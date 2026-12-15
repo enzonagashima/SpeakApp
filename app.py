@@ -1,25 +1,45 @@
-from flask import Flask, render_template_string, request, send_file, redirect, url_for, flash
-import pyttsx3
+"""SpeakApp: converte texto em áudio (TTS) com Flask e pyttsx3."""
+
 import os
 import tempfile
-from werkzeug.utils import secure_filename
+import uuid
+from datetime import date
+from functools import lru_cache
+
+import pyttsx3
+from flask import Flask, abort, flash, render_template_string, request, send_from_directory
 
 app = Flask(__name__)
-app.secret_key = "segredo_simples"
+app.secret_key = os.getenv("SECRET_KEY") or os.urandom(24)
 
+AUDIO_DIR = os.path.join(tempfile.gettempdir(), "speakapp")
+os.makedirs(AUDIO_DIR, exist_ok=True)
+MAX_CHARS = 20_000
+
+
+@lru_cache(maxsize=1)
 def get_voice_options():
+    """Lista as vozes TTS instaladas no sistema (nome e idioma)."""
     engine = pyttsx3.init()
-    voices = engine.getProperty('voices')
-    # Prepara opções de voz (exibe o nome e o idioma)
     options = []
-    for voice in voices:
-        lang = str(voice.languages[0]) if voice.languages else ""
-        options.append({
-            'id': voice.id,
-            'name': voice.name,
-            'lang': lang.replace("b'", '').replace("'", ''),
-        })
-    return options
+    for voice in engine.getProperty("voices"):
+        lang = voice.languages[0] if voice.languages else ""
+        if isinstance(lang, bytes):
+            lang = lang.decode("utf-8", errors="ignore")
+        options.append({"id": voice.id, "name": voice.name, "lang": str(lang).strip("\x05")})
+    return tuple(options)
+
+
+def gerar_audio(texto, voice_id):
+    """Gera o arquivo de áudio e devolve o nome dele dentro de AUDIO_DIR."""
+    filename = f"{uuid.uuid4().hex}.wav"
+    engine = pyttsx3.init()
+    if voice_id:
+        engine.setProperty("voice", voice_id)
+    engine.save_to_file(texto, os.path.join(AUDIO_DIR, filename))
+    engine.runAndWait()
+    return filename
+
 
 HTML_TEMPLATE = '''
 <!DOCTYPE html>
@@ -51,13 +71,13 @@ HTML_TEMPLATE = '''
                 <input class="form-control" type="file" name="file" id="file" accept=".txt">
             </div>
             <div class="mb-3">
-                <textarea class="form-control" name="text" id="text" rows="8" placeholder="Cole ou digite seu texto aqui..."></textarea>
+                <textarea class="form-control" name="text" id="text" rows="8" maxlength="{{max_chars}}" placeholder="Cole ou digite seu texto aqui...">{{text}}</textarea>
             </div>
             <div class="mb-3">
                 <label for="voice" class="form-label">Escolha a voz:</label>
                 <select class="form-select" name="voice" id="voice">
                 {% for v in voices %}
-                    <option value="{{v.id}}">{{v.name}} [{{v.lang}}]</option>
+                    <option value="{{v.id}}" {% if v.id == selected_voice %}selected{% endif %}>{{v.name}} [{{v.lang}}]</option>
                 {% endfor %}
                 </select>
             </div>
@@ -70,61 +90,75 @@ HTML_TEMPLATE = '''
         {% endwith %}
         {% if audio_url %}
             <div class="alert alert-success mt-4">
-                <h5>Audio gerado!</h5>
+                <h5>Áudio gerado!</h5>
                 <audio controls src="{{ audio_url }}"></audio>
                 <br>
-                <a href="{{ audio_url }}" download="audio.mp3" class="btn btn-primary mt-2">Baixar Áudio</a>
+                <a href="{{ audio_url }}" download="audio.wav" class="btn btn-primary mt-2">Baixar Áudio</a>
             </div>
         {% endif %}
     </div>
 </div>
 <div class="text-center footer">
-    Desenvolvido com amor usando Flask e pyttsx3 &middot; <small>Enzo Hideki (te amo Neite){{year}}</small>
+    Desenvolvido com Flask e pyttsx3 &middot; <small>Enzo Hideki &copy; {{year}}</small>
 </div>
 </body>
 </html>
 '''
 
+
+def render(**ctx):
+    defaults = {
+        "audio_url": None,
+        "voices": get_voice_options(),
+        "year": date.today().year,
+        "max_chars": MAX_CHARS,
+        "text": "",
+        "selected_voice": None,
+    }
+    defaults.update(ctx)
+    return render_template_string(HTML_TEMPLATE, **defaults)
+
+
 @app.route("/", methods=["GET", "POST"])
 def index():
-    audio_url = None
-    voices = get_voice_options()
-    if request.method == "POST":
-        texto = ""
-        f = request.files.get("file")
-        if f and f.filename:
-            if not f.filename.lower().endswith('.txt'):
-                flash("Envie apenas arquivos .txt!")
-                return render_template_string(HTML_TEMPLATE, audio_url=None, voices=voices, year=2024)
-            safe_name = secure_filename(f.filename)
-            texto = f.read().decode('utf-8')
-        elif request.form.get("text"):
-            texto = request.form.get("text")
-        if not texto.strip():
-            flash("Por favor, envie um arquivo ou cole algum texto!")
-            return render_template_string(HTML_TEMPLATE, audio_url=None, voices=voices, year=2024)
-        voice_id = request.form.get("voice")
-        temp_dir = tempfile.gettempdir()
-        temp_audio_path = os.path.join(temp_dir, f"audio_{os.getpid()}.mp3")
-        engine = pyttsx3.init()
-        # Seleciona voz
-        if voice_id:
-            engine.setProperty('voice', voice_id)
-        engine.save_to_file(texto, temp_audio_path)
-        engine.runAndWait()
-        audio_url = url_for('audio', filename=os.path.basename(temp_audio_path))
-        return render_template_string(HTML_TEMPLATE, audio_url=audio_url, voices=voices, year=2024)
-    return render_template_string(HTML_TEMPLATE, audio_url=None, voices=voices, year=2024)
+    if request.method == "GET":
+        return render()
+
+    texto = request.form.get("text", "")
+    voice_id = request.form.get("voice") or None
+    arquivo = request.files.get("file")
+
+    if arquivo and arquivo.filename:
+        if not arquivo.filename.lower().endswith(".txt"):
+            flash("Envie apenas arquivos .txt!")
+            return render(text=texto, selected_voice=voice_id)
+        try:
+            texto = arquivo.read().decode("utf-8")
+        except UnicodeDecodeError:
+            flash("Não consegui ler o arquivo. Salve-o em UTF-8 e tente de novo.")
+            return render(selected_voice=voice_id)
+
+    if not texto.strip():
+        flash("Por favor, envie um arquivo ou cole algum texto!")
+        return render(selected_voice=voice_id)
+    if len(texto) > MAX_CHARS:
+        flash(f"Texto muito longo: o limite é {MAX_CHARS:,} caracteres.".replace(",", "."))
+        return render(text=texto[:MAX_CHARS], selected_voice=voice_id)
+
+    if voice_id and voice_id not in {v["id"] for v in get_voice_options()}:
+        voice_id = None
+
+    filename = gerar_audio(texto, voice_id)
+    return render(audio_url=f"/audio/{filename}", text=texto, selected_voice=voice_id)
+
 
 @app.route("/audio/<filename>")
 def audio(filename):
-    temp_dir = tempfile.gettempdir()
-    temp_audio_path = os.path.join(temp_dir, filename)
-    if os.path.exists(temp_audio_path):
-        return send_file(temp_audio_path, mimetype="audio/mpeg", as_attachment=False, download_name="audio.mp3")
-    else:
-        flash("Áudio expirado ou não encontrado.")
-        return redirect(url_for('index'))
+    path = os.path.join(AUDIO_DIR, filename)
+    if not os.path.isfile(path):
+        abort(404)
+    return send_from_directory(AUDIO_DIR, filename, mimetype="audio/wav")
 
-if __name__ == '__main__':
-    app.run(debug=True)
+
+if __name__ == "__main__":
+    app.run(debug=os.getenv("FLASK_DEBUG") == "1")
